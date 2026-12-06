@@ -1,0 +1,510 @@
+# ========================================
+# Shopware 6 - Nginx + PHP-FPM Stack - docker-compose.yml - START
+# WSC Standard Stack
+# ========================================
+
+services:
+
+  # ========================================
+  # Shopware App (Nginx + PHP-FPM, offizielles docker-base Image)
+  # ========================================
+  app:
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM ghcr.io/shopware/docker-base:8.4-nginx
+        USER root
+        COPY --from=composer:latest --chown=82:82 /usr/bin/composer /usr/bin/composer
+        RUN apk add --no-cache git unzip curl jq nodejs npm bash && \
+            npm install -g mjml
+        RUN mkdir -p /var/www/.npm && chown -R 82:82 /var/www/.npm
+        USER www-data
+    image: ${COMPOSE_PROJECT_NAME}-app:latest
+    container_name: ${COMPOSE_PROJECT_NAME}-app
+    restart: unless-stopped
+    environment:
+      - TZ=${TIMEZONE}
+      - PHP_MEMORY_LIMIT=${PHP_MEMORY_LIMIT}
+      - DATABASE_URL=mysql://${SQL_USER}:${SQL_PASSWORD}@sql:3306/${SQL_DATABASE}
+      # Redis-DSNs fuer configs/shopware/z-shopware.yaml (%env(...)%) - ohne
+      # diese vier Variablen fehlt Symfony beim Boot ein EnvNotFoundException-
+      # Wert. Gleiches REDIS_PASSWORD fuer beide Instanzen, DB-Nummern passend
+      # zu den Kommentaren bei den redis-cache/redis-messenger-Services.
+      - REDIS_CACHE_URL=redis://:${REDIS_PASSWORD}@redis-cache:6379/2
+      - REDIS_SESSION_DSN=redis://:${REDIS_PASSWORD}@redis-cache:6379/0
+      - REDIS_LOCK_DSN=redis://:${REDIS_PASSWORD}@redis-cache:6379/1
+      - MESSENGER_TRANSPORT_DSN=redis://:${REDIS_PASSWORD}@redis-messenger:6379
+      - APP_ENV=prod
+      - APP_SECRET=${APP_SECRET}
+      - MAILER_DSN=${MAILER_DSN}
+      - APP_URL=https://${PRIMARY_DOMAIN}
+      - INSTANCE_ID=${INSTANCE_ID}
+      - TRUSTED_PROXIES=127.0.0.1,REMOTE_ADDR,172.0.0.0/8,192.168.0.0/16,10.0.0.0/8
+      - SHOPWARE_HTTP_CACHE_ENABLED=1
+      - SHOPWARE_HTTP_DEFAULT_TTL=7200
+      - OPENSEARCH_URL=opensearch:9200
+      - SHOPWARE_ES_ENABLED=1
+      - SHOPWARE_ES_INDEXING_ENABLED=1
+      - SHOPWARE_ES_INDEX_PREFIX=${OPENSEARCH_INDEX_PREFIX}
+      - COMPOSER_ALLOW_SUPERUSER=1
+    volumes:
+      - www-data:/var/www/html
+      - ./configs/php/shopware.ini:/usr/local/etc/php/conf.d/shopware.ini:ro
+      - ./configs/php/opcache-blacklist.txt:/etc/opcache-blacklist.txt:ro
+    networks:
+      - default
+      - ${PROXY_NETWORK}
+    depends_on:
+      sql:
+        condition: service_healthy
+      redis-cache:
+        condition: service_healthy
+      redis-messenger:
+        condition: service_healthy
+      opensearch:
+        condition: service_healthy
+    healthcheck:
+      # Prueft, dass nginx+php antworten. Hinweis: Liefert die App dauerhaft 5xx
+      # (z.B. Setup/Migration noetig), kann Autoheal in eine Restart-Schleife laufen
+      # -> beim Erst-Deploy beobachten, ggf. autoheal-Label temporaer entfernen.
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8000/admin || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    labels:
+      # ----------------------------------------
+      # Self-Healing
+      # ----------------------------------------
+      - autoheal=true
+      - autoheal.stop.timeout=10
+      # ----------------------------------------
+      # Traefik
+      # ----------------------------------------
+      - traefik.enable=true
+      - traefik.docker.network=${PROXY_NETWORK}
+      # HTTP -> HTTPS Redirect
+      - traefik.http.routers.${COMPOSE_PROJECT_NAME}-http.rule=${HOSTRULE}
+      - traefik.http.routers.${COMPOSE_PROJECT_NAME}-http.entrypoints=web-http
+      - traefik.http.routers.${COMPOSE_PROJECT_NAME}-http.middlewares=redirect-to-https@file
+      # HTTPS Router
+      - traefik.http.routers.${COMPOSE_PROJECT_NAME}.rule=${HOSTRULE}
+      - traefik.http.routers.${COMPOSE_PROJECT_NAME}.entrypoints=websecure-https
+      - traefik.http.routers.${COMPOSE_PROJECT_NAME}.tls.certresolver=letsEncrypt
+      - traefik.http.routers.${COMPOSE_PROJECT_NAME}.middlewares=redirect-to-non-www@file,geo-block@file
+      # docker-base Image: nginx lauscht auf Port 8000
+      - traefik.http.services.${COMPOSE_PROJECT_NAME}.loadbalancer.server.port=8000
+      # ----------------------------------------
+      # Ofelia Cronjobs (Schedule = 6-Feld-Cron MIT Sekunden!)
+      # ----------------------------------------
+      - ofelia.enabled=true
+      # 00:05 - OpenSearch Frontend Index aufraeumen
+      - ofelia.job-exec.${COMPOSE_PROJECT_NAME}-es-index-cleanup.schedule=0 5 0 * * *
+      - ofelia.job-exec.${COMPOSE_PROJECT_NAME}-es-index-cleanup.command=php /var/www/html/bin/console es:index:cleanup -f
+      - ofelia.job-exec.${COMPOSE_PROJECT_NAME}-es-index-cleanup.user=${CRONJOB_USER}
+      # 00:10 - OpenSearch Frontend neu indexieren
+      - ofelia.job-exec.${COMPOSE_PROJECT_NAME}-es-index-rebuild.schedule=0 10 0 * * *
+      - ofelia.job-exec.${COMPOSE_PROJECT_NAME}-es-index-rebuild.command=php /var/www/html/bin/console es:index
+      - ofelia.job-exec.${COMPOSE_PROJECT_NAME}-es-index-rebuild.user=${CRONJOB_USER}
+      # 00:15 - OpenSearch Admin neu indexieren
+      - ofelia.job-exec.${COMPOSE_PROJECT_NAME}-es-admin-index.schedule=0 15 0 * * *
+      - ofelia.job-exec.${COMPOSE_PROJECT_NAME}-es-admin-index.command=php /var/www/html/bin/console es:admin:index
+      - ofelia.job-exec.${COMPOSE_PROJECT_NAME}-es-admin-index.user=${CRONJOB_USER}
+      # 00:30 - Theme kompilieren
+      - ofelia.job-exec.${COMPOSE_PROJECT_NAME}-theme-compile.schedule=0 30 0 * * *
+      - ofelia.job-exec.${COMPOSE_PROJECT_NAME}-theme-compile.command=php /var/www/html/bin/console theme:compile
+      - ofelia.job-exec.${COMPOSE_PROJECT_NAME}-theme-compile.user=${CRONJOB_USER}
+      # 00:45 - Cache aufwaermen
+      - ofelia.job-exec.${COMPOSE_PROJECT_NAME}-cache-warmup.schedule=0 45 0 * * *
+      - ofelia.job-exec.${COMPOSE_PROJECT_NAME}-cache-warmup.command=php /var/www/html/bin/console cache:warmup
+      - ofelia.job-exec.${COMPOSE_PROJECT_NAME}-cache-warmup.user=${CRONJOB_USER}
+      # 02:00 - Sitemap generieren
+      - ofelia.job-exec.${COMPOSE_PROJECT_NAME}-sitemap-generate.schedule=0 0 2 * * *
+      - ofelia.job-exec.${COMPOSE_PROJECT_NAME}-sitemap-generate.command=php /var/www/html/bin/console sitemap:generate
+      - ofelia.job-exec.${COMPOSE_PROJECT_NAME}-sitemap-generate.user=${CRONJOB_USER}
+      # alle 6h - Verzoegerte Cache-Keys loeschen
+      - ofelia.job-exec.${COMPOSE_PROJECT_NAME}-cache-clear-delayed.schedule=0 0 */6 * * *
+      - ofelia.job-exec.${COMPOSE_PROJECT_NAME}-cache-clear-delayed.command=php /var/www/html/bin/console cache:clear:delayed
+      - ofelia.job-exec.${COMPOSE_PROJECT_NAME}-cache-clear-delayed.user=${CRONJOB_USER}
+
+  # ========================================
+  # Scheduler (zyklisch via --time-limit; restart-Policy statt Autoheal)
+  # ========================================
+  scheduler:
+    image: ghcr.io/shopware/docker-base:8.4-fpm
+    container_name: ${COMPOSE_PROJECT_NAME}-scheduler
+    restart: unless-stopped
+    working_dir: /var/www/html
+    command: ["php", "bin/console", "scheduled-task:run", "--time-limit=300", "--memory-limit=${PHP_MEMORY_LIMIT}"]
+    environment:
+      - TZ=${TIMEZONE}
+      - PHP_MEMORY_LIMIT=${PHP_MEMORY_LIMIT}
+      - DATABASE_URL=mysql://${SQL_USER}:${SQL_PASSWORD}@sql:3306/${SQL_DATABASE}
+      # Redis-DSNs fuer configs/shopware/z-shopware.yaml (%env(...)%) - ohne
+      # diese vier Variablen fehlt Symfony beim Boot ein EnvNotFoundException-
+      # Wert. Gleiches REDIS_PASSWORD fuer beide Instanzen, DB-Nummern passend
+      # zu den Kommentaren bei den redis-cache/redis-messenger-Services.
+      - REDIS_CACHE_URL=redis://:${REDIS_PASSWORD}@redis-cache:6379/2
+      - REDIS_SESSION_DSN=redis://:${REDIS_PASSWORD}@redis-cache:6379/0
+      - REDIS_LOCK_DSN=redis://:${REDIS_PASSWORD}@redis-cache:6379/1
+      - MESSENGER_TRANSPORT_DSN=redis://:${REDIS_PASSWORD}@redis-messenger:6379
+      - APP_ENV=prod
+      - APP_SECRET=${APP_SECRET}
+      - MAILER_DSN=${MAILER_DSN}
+      - OPENSEARCH_URL=opensearch:9200
+      - SHOPWARE_ES_ENABLED=1
+    volumes:
+      - www-data:/var/www/html
+      - ./configs/php/shopware.ini:/usr/local/etc/php/conf.d/shopware.ini:ro
+      - ./configs/php/opcache-blacklist.txt:/etc/opcache-blacklist.txt:ro
+    networks:
+      - default
+    depends_on:
+      app:
+        condition: service_started
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ========================================
+  # Worker (async + low_priority -> Redis, failed -> SQL)
+  # zyklisch via --time-limit; restart-Policy statt Autoheal
+  #
+  # Eigener Build (statt reinem Base-Image): installiert c2patool fuer den
+  # WSC_SWPlugin_AiSeoTools-Handler ScanMediaForAiContentHandler (liest
+  # C2PA/Content-Credentials-Manifeste aus hochgeladenen Medien, laeuft im
+  # async-Transport -> genau dieser Worker-Container).
+  #
+  # WICHTIG: c2patool gibt es nur als glibc-Release-Binary, docker-base ist
+  # Alpine (musl). "gcompat" (glibc-Kompatibilitaetsschicht) reicht NICHT aus
+  # -> Absturz "Error relocating /usr/local/bin/c2patool: __res_init: symbol
+  # not found" (Resolver-Symbol fehlt im gcompat-Shim, getestet). Deshalb wird
+  # c2patool hier stattdessen nativ fuer musl aus Source gebaut (cargo install,
+  # Rust-Alpine-Builder-Stage) -> echtes musl-Binary, keine glibc-Kompatibilitaet
+  # noetig. Kostet ca. 3-4 Min. zusaetzliche Build-Zeit, laeuft nur bei
+  # docker-compose-Build, nicht im laufenden Betrieb.
+  # ========================================
+  worker:
+    build:
+      context: .
+      # HINWEIS: "docker compose config" interpoliert ${VAR} im GESAMTEN YAML,
+      # auch innerhalb von dockerfile_inline -> Dockerfile-ARGs mit ${...}
+      # wuerden hier leergefegt (siehe CICD-Actions.md "Compose-Validierung").
+      # Deshalb die c2patool-Version direkt im RUN-Befehl hartkodiert, kein ARG.
+      dockerfile_inline: |
+        FROM rust:alpine AS c2patool-builder
+        RUN apk add --no-cache musl-dev pkgconfig openssl-dev openssl-libs-static perl make
+        RUN cargo install c2patool --version 0.9.12 --locked
+
+        FROM ghcr.io/shopware/docker-base:8.4-fpm
+        USER root
+        COPY --from=c2patool-builder /usr/local/cargo/bin/c2patool /usr/local/bin/c2patool
+        USER www-data
+    image: ${COMPOSE_PROJECT_NAME}-worker:latest
+    container_name: ${COMPOSE_PROJECT_NAME}-worker
+    restart: unless-stopped
+    working_dir: /var/www/html
+    command: ["php", "bin/console", "messenger:consume", "async", "low_priority", "--time-limit=300", "--memory-limit=${PHP_MEMORY_LIMIT}"]
+    environment:
+      - TZ=${TIMEZONE}
+      - PHP_MEMORY_LIMIT=${PHP_MEMORY_LIMIT}
+      - DATABASE_URL=mysql://${SQL_USER}:${SQL_PASSWORD}@sql:3306/${SQL_DATABASE}
+      # Redis-DSNs fuer configs/shopware/z-shopware.yaml (%env(...)%) - ohne
+      # diese vier Variablen fehlt Symfony beim Boot ein EnvNotFoundException-
+      # Wert. Gleiches REDIS_PASSWORD fuer beide Instanzen, DB-Nummern passend
+      # zu den Kommentaren bei den redis-cache/redis-messenger-Services.
+      - REDIS_CACHE_URL=redis://:${REDIS_PASSWORD}@redis-cache:6379/2
+      - REDIS_SESSION_DSN=redis://:${REDIS_PASSWORD}@redis-cache:6379/0
+      - REDIS_LOCK_DSN=redis://:${REDIS_PASSWORD}@redis-cache:6379/1
+      - MESSENGER_TRANSPORT_DSN=redis://:${REDIS_PASSWORD}@redis-messenger:6379
+      - APP_ENV=prod
+      - APP_SECRET=${APP_SECRET}
+      - MAILER_DSN=${MAILER_DSN}
+      - OPENSEARCH_URL=opensearch:9200
+      - SHOPWARE_ES_ENABLED=1
+    volumes:
+      - www-data:/var/www/html
+      - ./configs/php/shopware.ini:/usr/local/etc/php/conf.d/shopware.ini:ro
+      - ./configs/php/opcache-blacklist.txt:/etc/opcache-blacklist.txt:ro
+    networks:
+      - default
+    depends_on:
+      app:
+        condition: service_started
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ========================================
+  # OpenSearch 3
+  # ========================================
+  opensearch:
+    image: opensearchproject/opensearch:3
+    container_name: ${COMPOSE_PROJECT_NAME}-search
+    restart: unless-stopped
+    environment:
+      - cluster.name=opensearch-cluster
+      - node.name=opensearch-node1
+      - discovery.type=single-node
+      - bootstrap.memory_lock=true
+      - "OPENSEARCH_JAVA_OPTS=-Xms1536m -Xmx1536m"
+      - plugins.security.disabled=true
+      - OPENSEARCH_INITIAL_ADMIN_PASSWORD=${OPENSEARCH_INITIAL_ADMIN_PASSWORD}
+      - TZ=${TIMEZONE}
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 65536
+        hard: 65536
+    volumes:
+      - search-data:/usr/share/opensearch/data
+    networks:
+      default:
+        aliases:
+          - elastic
+          - elasticsearch
+          - osearch
+          - opensearch
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200/_cluster/health | grep -q '\"status\":\"green\"\\|\"status\":\"yellow\"'"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    labels:
+      - autoheal=true
+      - autoheal.stop.timeout=30
+
+  # ========================================
+  # Redis Cache + Sessions + Locks (volatile-lru)
+  # ========================================
+  redis-cache:
+    image: redis:7-alpine
+    container_name: ${COMPOSE_PROJECT_NAME}-redis-cache
+    restart: unless-stopped
+    command: >
+      redis-server
+      --appendonly yes
+      --databases 16
+      --requirepass ${REDIS_PASSWORD}
+      --maxmemory 1gb
+      --maxmemory-policy volatile-lru
+      --appendfsync everysec
+    environment:
+      - TZ=${TIMEZONE}
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: "1G"
+    volumes:
+      - redis-cache-data:/data
+    networks:
+      default:
+        aliases:
+          - redis-cache
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    labels:
+      - autoheal=true
+      - autoheal.stop.timeout=10
+
+  # ========================================
+  # Redis Messenger (noeviction, failed-Jobs -> SQL)
+  # ========================================
+  redis-messenger:
+    image: redis:7-alpine
+    container_name: ${COMPOSE_PROJECT_NAME}-redis-messenger
+    restart: unless-stopped
+    command: >
+      redis-server
+      --databases 16
+      --requirepass ${REDIS_PASSWORD}
+      --appendonly yes
+      --maxmemory 512mb
+      --maxmemory-policy noeviction
+      --appendfsync everysec
+    environment:
+      - TZ=${TIMEZONE}
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: "512M"
+    volumes:
+      - redis-messenger-data:/data
+    networks:
+      default:
+        aliases:
+          - redis-messenger
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    labels:
+      - autoheal=true
+      - autoheal.stop.timeout=10
+
+  # ========================================
+  # MariaDB (DB-Backup ueber shyim docker-backup Labels)
+  # ========================================
+  sql:
+    image: mariadb:11.4
+    container_name: ${COMPOSE_PROJECT_NAME}-sql
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: "8G"
+    environment:
+      - MYSQL_ROOT_PASSWORD=${SQL_ROOT_PASSWORD}
+      - MYSQL_DATABASE=${SQL_DATABASE}
+      - MYSQL_USER=${SQL_USER}
+      - MYSQL_PASSWORD=${SQL_PASSWORD}
+      - MARIADB_AUTO_UPGRADE=1
+      - MYSQL_CHARSET=utf8mb4
+      - TZ=${TIMEZONE}
+    volumes:
+      - sql-data:/var/lib/mysql
+      - ./configs/sql/custom.cnf:/etc/mysql/mariadb.conf.d/99-custom.cnf:ro
+    networks:
+      default:
+        aliases:
+          - mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mariadb-admin ping -uroot -p\"${SQL_ROOT_PASSWORD}\" || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    labels:
+      # Self-Healing (DB braucht laengeren Stop-Timeout)
+      - autoheal=true
+      - autoheal.stop.timeout=30
+      # DB-Backup via shyim (Schedule = 5-Feld-Cron!)
+      - docker-backup.enable=true
+      - docker-backup.db.type=mysql
+      - docker-backup.db.schedule=${BACKUP_SCHEDULE}
+      - docker-backup.db.retention=${BACKUP_RETENTION}
+
+  # ========================================
+  # Backup-Helper (idle) - Ziel fuer den Ofelia Datei-Backup job-exec
+  # (shyim sichert nur named volumes; www-data ist bind-backed -> Ofelia-tar)
+  # ========================================
+  backup-helper:
+    image: alpine:3.21
+    container_name: ${COMPOSE_PROJECT_NAME}-backup-helper
+    command: ["tail", "-f", "/dev/null"]
+    environment:
+      - TZ=${TIMEZONE}
+    networks:
+      - default
+    restart: unless-stopped
+    volumes:
+      - www-data:/var/www/html:ro      # Shopware Code + Media (read-only)
+      - ${BACKUP_PATH}:/backups:rw      # Ziel fuer die tar-Archive
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    labels:
+      # Datei-Backup via Ofelia: taeglich 05:00 tar.gz, Retention 5 Tage (6-Feld-Cron!)
+      - ofelia.enabled=true
+      - ofelia.job-exec.${COMPOSE_PROJECT_NAME}-files.schedule=0 0 5 * * *
+      - ofelia.job-exec.${COMPOSE_PROJECT_NAME}-files.command=sh -c "mkdir -p /backups/${COMPOSE_PROJECT_NAME}/files && tar czf /backups/${COMPOSE_PROJECT_NAME}/files/files-$$(date +%Y%m%d-%H%M%S).tar.gz -C /var/www/html . && find /backups/${COMPOSE_PROJECT_NAME}/files -name '*.tar.gz' -mtime +5 -delete"
+
+# ========================================
+# Networks
+# ========================================
+networks:
+  default:
+    driver: bridge
+  traefik_proxy_network:
+    external: true
+    name: ${PROXY_NETWORK}
+
+# ========================================
+# Volumes (named volumes mit bind-Device -> Daten im ./volumes Ordner)
+# Hinweis: relative device-Pfade loest Compose v2 selbst gegen das
+# Verzeichnis DIESER Compose-Datei auf (getestet, auch bei "docker compose
+# -f /anderer/pfad/docker-compose.yml" aus einem fremden cwd) - robuster als
+# ${PWD} (Shell-Variable, haengt vom Aufruf-cwd ab und loest bei Deploys aus
+# einem anderen Verzeichnis - z.B. ueber DockHand - still den falschen Pfad
+# auf). Die device-Zielverzeichnisse selbst legt der "local"-Treiber NICHT
+# an, muessen also existieren -> siehe volumes/*/.gitkeep in .gitignore.
+# ========================================
+volumes:
+  redis-cache-data:
+    driver: local
+    driver_opts:
+      device: ./volumes/redis-cache
+      o: bind
+      type: none
+
+  redis-messenger-data:
+    driver: local
+    driver_opts:
+      device: ./volumes/redis-messenger
+      o: bind
+      type: none
+
+  search-data:
+    driver: local
+    driver_opts:
+      device: ./volumes/search
+      o: bind
+      type: none
+
+  sql-data:
+    driver: local
+    driver_opts:
+      device: ./volumes/sql
+      o: bind
+      type: none
+
+  www-data:
+    driver: local
+    driver_opts:
+      device: ./volumes/html
+      o: bind
+      type: none
+# ========================================
+# Shopware 6 - docker-compose.yml - ENDE
+# ========================================

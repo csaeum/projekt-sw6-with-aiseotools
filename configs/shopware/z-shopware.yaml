@@ -1,0 +1,193 @@
+# ========================================
+# WSC - Shopware 6 - Basis-Konfiguration
+# Gültig für: Mobirex, Craftingbay, Schicker
+# ========================================
+
+framework:
+  # Proxy-Konfiguration
+  http_method_override: true
+  trusted_proxies: '%env(TRUSTED_PROXIES)%'
+  trusted_headers: ['x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-forwarded-port']
+
+  # Symfony Secrets deaktivieren
+  secrets:
+    enabled: false
+
+  # ========================================
+  # Cache-Konfiguration
+  # App Cache, HTTP Cache, Object Cache → Redis
+  # ========================================
+  cache:
+    app: cache.adapter.redis_tag_aware
+    default_redis_provider: '%env(REDIS_CACHE_URL)%'
+
+    pools:
+      cache.http:
+        adapter: cache.adapter.redis_tag_aware
+        default_lifetime: 3600
+
+      cache.object:
+        adapter: cache.adapter.redis_tag_aware
+        default_lifetime: 3600
+
+      cache.validator:
+        adapter: cache.adapter.redis_tag_aware
+        default_lifetime: 3600
+
+  # ========================================
+  # Session-Konfiguration (Redis DB 0)
+  # ========================================
+  session:
+    handler_id: 'session.handler.redis'
+    cookie_secure: auto
+    cookie_samesite: lax
+    gc_maxlifetime: 3600
+
+  # ========================================
+  # Lock-Konfiguration (Redis DB 1)
+  # ========================================
+  lock:
+    redis:
+      - '%env(REDIS_LOCK_DSN)%'
+
+  # ========================================
+  # Messenger-Konfiguration
+  #
+  # STRATEGIE:
+  # - async + low_priority → Redis (schnell, kein Polling)
+  # - failed → SQL (sicher, kein Redis-Volllauf-Risiko!)
+  #
+  # WARUM failed auf SQL?
+  # Fehlgeschlagene Jobs (z.B. falsche E-Mail-Adressen) sammeln
+  # sich sonst in Redis an → Redis läuft voll → noeviction blockiert
+  # alle neuen Jobs → kompletter Stillstand (Schicker-Problem!)
+  # ========================================
+  messenger:
+    failure_transport: failed
+
+    transports:
+      # ----------------------------------------
+      # Async Transport → Redis
+      # Normale Jobs: Bestellungen, Indexierung etc.
+      # ----------------------------------------
+      async:
+        dsn: '%env(MESSENGER_TRANSPORT_DSN)%'
+        retry_strategy:
+          max_retries: 3        # Nach 3 Versuchen → failed
+          delay: 1000           # 1s Wartezeit vor Retry
+          multiplier: 2         # 1s → 2s → 4s
+          max_delay: 0
+        options:
+          stream: 'messages'
+          group: 'shopware'
+          consumer: 'consumer'
+          auto_setup: true
+          delete_after_ack: true
+
+      # ----------------------------------------
+      # Low Priority Transport → Redis
+      # Unkritische Jobs: Sitemap, Reports etc.
+      # ----------------------------------------
+      low_priority:
+        dsn: '%env(MESSENGER_TRANSPORT_DSN)%'
+        retry_strategy:
+          max_retries: 3        # Nach 3 Versuchen → failed
+          delay: 2000           # 2s Wartezeit (weniger dringend)
+          multiplier: 2         # 2s → 4s → 8s
+          max_delay: 0
+        options:
+          stream: 'low_priority'
+          group: 'shopware'
+          consumer: 'consumer'
+          auto_setup: true
+          delete_after_ack: true
+
+      # ----------------------------------------
+      # Failed Transport → SQL (NICHT Redis!)
+      # Fehlgeschlagene Jobs sicher in DB ablegen
+      # Manuell einsehbar + löschbar ohne Redis-Druck
+      # ----------------------------------------
+      failed:
+        dsn: 'doctrine://default?table_name=messenger_messages&queue_name=failed'
+
+# ========================================
+# Monolog (Logging) - reduziert
+# ========================================
+monolog:
+  handlers:
+    main:
+      level: error
+      buffer_size: 30
+
+    business_event_handler_buffer:
+      level: warning
+
+# ========================================
+# Shopware-Konfiguration
+# ========================================
+shopware:
+  # Admin Worker deaktivieren (wir nutzen Worker-Container)
+  admin_worker:
+    enable_admin_worker: false
+    poll_interval: 30
+
+  # API-Konfiguration
+  api:
+    access_token_ttl: 'PT4H'
+    refresh_token_ttl: 'P1W'
+
+  # Cache-Konfiguration
+  cache:
+    cache_compression: false
+
+  # Cart-Konfiguration
+  cart:
+    compress: true
+    compression_method: 'zstd'
+    expire_days: 120
+
+  # Increment Storage in MySQL (sicher!)
+  increment:
+    storage:
+      type: 'mysql'
+
+  # Number Range in MySQL
+  number_range:
+    increment_storage: 'mysql'
+
+  # Mail-Konfiguration
+  mail:
+    update_mail_variables_on_send: false
+
+  # Media
+  media:
+    enable_url_upload_feature: true
+    enable_url_validation: true
+    # Thumbnails ueber imagor statt lokaler Generierung (WSC_SWPlugin_AiSeoTools,
+    # RemoteThumbnailUrlSubscriber). Live gegen craftingbay.de getestet -> aktiv.
+    # Setzt einen erreichbaren imagor-Endpunkt voraus (Docker-Stacks/docker-imagor-media),
+    # sonst brechen alle Produktbilder im Storefront.
+    remote_thumbnails:
+      enable: true
+
+# ========================================
+# Services (Redis Handler)
+# ========================================
+services:
+  # Redis Session Handler (nutzt DB 0 von redis-cache)
+  session.handler.redis:
+    class: Symfony\Component\HttpFoundation\Session\Storage\Handler\RedisSessionHandler
+    arguments:
+      - '@redis.session_connection'
+      - prefix: 'sess_'
+        ttl: 3600
+
+  # Redis Session Connection
+  redis.session_connection:
+    class: Redis
+    factory: ['Symfony\Component\Cache\Adapter\RedisAdapter', 'createConnection']
+    arguments:
+      - '%env(REDIS_SESSION_DSN)%'
+      - retry_interval: 2
+        timeout: 5
+        persistent_id: 'session'
