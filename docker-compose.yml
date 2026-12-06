@@ -136,7 +136,7 @@ services:
   # Scheduler (zyklisch via --time-limit; restart-Policy statt Autoheal)
   # ========================================
   scheduler:
-    image: ghcr.io/shopware/docker-base:8.4-fpm
+    image: ghcr.io/shopware/docker-base:8.5-fpm
     container_name: ${COMPOSE_PROJECT_NAME}-scheduler
     restart: unless-stopped
     working_dir: /var/www/html
@@ -203,7 +203,7 @@ services:
         RUN apk add --no-cache musl-dev pkgconfig openssl-dev openssl-libs-static perl make
         RUN cargo install c2patool --version 0.9.12 --locked
 
-        FROM ghcr.io/shopware/docker-base:8.4-fpm
+        FROM ghcr.io/shopware/docker-base:8.5-fpm
         USER root
         COPY --from=c2patool-builder /usr/local/cargo/bin/c2patool /usr/local/bin/c2patool
         USER www-data
