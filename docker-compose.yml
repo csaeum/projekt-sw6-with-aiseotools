@@ -295,7 +295,7 @@ services:
   # Redis Cache + Sessions + Locks (volatile-lru)
   # ========================================
   redis-cache:
-    image: redis:7-alpine
+    image: redis:8-alpine
     container_name: ${COMPOSE_PROJECT_NAME}-redis-cache
     restart: unless-stopped
     command: >
@@ -337,7 +337,7 @@ services:
   # Redis Messenger (noeviction, failed-Jobs -> SQL)
   # ========================================
   redis-messenger:
-    image: redis:7-alpine
+    image: redis:8-alpine
     container_name: ${COMPOSE_PROJECT_NAME}-redis-messenger
     restart: unless-stopped
     command: >
